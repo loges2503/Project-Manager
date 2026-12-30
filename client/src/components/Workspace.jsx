@@ -13,13 +13,42 @@ const EMPTY_FILTERS = {
   assigneeId: '',
 };
 
-export function Workspace() {
+const TASKS_PAGE_SIZE = 10;
+
+const EMPTY_PAGINATION = {
+  page: 1,
+  limit: TASKS_PAGE_SIZE,
+  total: 0,
+  totalPages: 0,
+  hasNextPage: false,
+  hasPrevPage: false,
+};
+
+const STATUS_TABS = [
+  { value: 'todo', label: 'To do' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'done', label: 'Done' },
+  { value: '', label: 'All tasks' },
+];
+
+function getDefaultFiltersForProject(project) {
+  if (!project) return EMPTY_FILTERS;
+  // Members see "To do" tasks first; owners start on "All tasks"
+  return {
+    ...EMPTY_FILTERS,
+    status: project.isOwner ? '' : 'todo',
+  };
+}
+
+export function Workspace({ onActiveProjectChange, refreshKey = 0 }) {
   const [projects, setProjects] = useState([]);
   const [selectedProjectId, setSelectedProjectId] = useState('');
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [projectsError, setProjectsError] = useState('');
 
   const [tasks, setTasks] = useState([]);
+  const [pagination, setPagination] = useState(EMPTY_PAGINATION);
+  const [page, setPage] = useState(1);
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [tasksError, setTasksError] = useState('');
 
@@ -33,6 +62,15 @@ export function Workspace() {
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId) || null;
 
+  useEffect(() => {
+    if (!onActiveProjectChange) return;
+    if (selectedProject) {
+      onActiveProjectChange({ id: selectedProject.id, name: selectedProject.name });
+    } else {
+      onActiveProjectChange(null);
+    }
+  }, [selectedProject, onActiveProjectChange]);
+
   const hasActiveFilters = Boolean(
     filters.q.trim() || filters.status || filters.priority || filters.assigneeId
   );
@@ -45,11 +83,14 @@ export function Workspace() {
         const data = await listProjects();
         if (!active) return;
         setProjects(data.projects);
+        const initialProject = data.projects[0] || null;
         setSelectedProjectId((currentId) => {
-          if (currentId && data.projects.some((p) => p.id === currentId)) {
-            return currentId;
+          const match = currentId && data.projects.find((p) => p.id === currentId);
+          const chosen = match || initialProject;
+          if (chosen) {
+            setFilters(getDefaultFiltersForProject(chosen));
           }
-          return data.projects[0]?.id || '';
+          return chosen?.id || '';
         });
       } catch (err) {
         if (active) {
@@ -68,7 +109,7 @@ export function Workspace() {
     };
   }, []);
 
-  const loadTasks = useCallback(async (projectId, activeFilters) => {
+  const loadTasks = useCallback(async (projectId, activeFilters, targetPage = 1) => {
     if (!projectId) return;
 
     setLoadingTasks(true);
@@ -80,8 +121,20 @@ export function Workspace() {
         status: activeFilters.status,
         priority: activeFilters.priority,
         assigneeId: activeFilters.assigneeId,
+        page: targetPage,
+        limit: TASKS_PAGE_SIZE,
       });
       setTasks(data.tasks);
+      setPagination(
+        data.pagination || {
+          page: targetPage,
+          limit: TASKS_PAGE_SIZE,
+          total: data.tasks.length,
+          totalPages: data.tasks.length > 0 ? 1 : 0,
+          hasNextPage: false,
+          hasPrevPage: false,
+        }
+      );
     } catch (err) {
       setTasksError(err.message || 'Could not load tasks.');
     } finally {
@@ -92,16 +145,24 @@ export function Workspace() {
   useEffect(() => {
     if (!selectedProjectId) return;
     const timer = setTimeout(() => {
-      loadTasks(selectedProjectId, filters);
+      loadTasks(selectedProjectId, filters, page);
     }, filters.q ? 200 : 0);
 
     return () => clearTimeout(timer);
-  }, [selectedProjectId, filters, loadTasks]);
+  }, [selectedProjectId, filters, page, loadTasks, refreshKey]);
+
+  function updateFilters(updater) {
+    setPage(1);
+    setFilters(updater);
+  }
 
   function handleSelectProject(projectId) {
+    const nextProject = projects.find((project) => project.id === projectId) || null;
     setSelectedProjectId(projectId);
     setTasks([]);
-    setFilters(EMPTY_FILTERS);
+    setPagination(EMPTY_PAGINATION);
+    setPage(1);
+    setFilters(getDefaultFiltersForProject(nextProject));
     setShowMembers(false);
     setTaskFormOpen(false);
     setEditingTask(null);
@@ -118,7 +179,7 @@ export function Workspace() {
       prev.map((project) => (project.id === updatedProject.id ? updatedProject : project))
     );
     // Refresh tasks in case a removed member was unassigned from any task
-    loadTasks(updatedProject.id, filters);
+    loadTasks(updatedProject.id, filters, page);
   }
 
   function openNewTaskForm() {
@@ -150,7 +211,12 @@ export function Workspace() {
         await createTask({ ...payload, projectId: selectedProject.id });
       }
       closeTaskForm();
-      await loadTasks(selectedProject.id, filters);
+      const targetPage = editingTask ? page : 1;
+      if (!editingTask && page !== 1) {
+        setPage(1);
+      } else {
+        await loadTasks(selectedProject.id, filters, targetPage);
+      }
     } catch (err) {
       setTaskFormError(err.message || 'Could not save task.');
     } finally {
@@ -240,33 +306,46 @@ export function Workspace() {
               />
             )}
 
-            <div className="filter-bar" aria-label="Search and filter tasks">
+            <div className="status-tabs-bar" role="tablist" aria-label="Task status view">
+              {STATUS_TABS.map((tab) => {
+                const active = filters.status === tab.value;
+                return (
+                  <button
+                    key={tab.value || 'all'}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`status-tab ${active ? 'active' : ''}`}
+                    onClick={() => updateFilters((prev) => ({ ...prev, status: tab.value }))}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {!selectedProject.isOwner && filters.status === 'todo' && (
+              <div className="banner-note banner-tight">
+                Showing <strong>To do</strong> tasks first. Switch to <strong>All tasks</strong>{' '}
+                (or another tab) anytime to check and verify the rest.
+              </div>
+            )}
+
+            <div className="filter-bar filter-bar-compact" aria-label="Search and filter tasks">
               <input
                 type="search"
                 className="input filter-search"
                 placeholder="Search title or description..."
                 aria-label="Search tasks"
                 value={filters.q}
-                onChange={(e) => setFilters((prev) => ({ ...prev, q: e.target.value }))}
+                onChange={(e) => updateFilters((prev) => ({ ...prev, q: e.target.value }))}
               />
-
-              <select
-                className="input"
-                aria-label="Filter by status"
-                value={filters.status}
-                onChange={(e) => setFilters((prev) => ({ ...prev, status: e.target.value }))}
-              >
-                <option value="">All statuses</option>
-                <option value="todo">To do</option>
-                <option value="in_progress">In progress</option>
-                <option value="done">Done</option>
-              </select>
 
               <select
                 className="input"
                 aria-label="Filter by priority"
                 value={filters.priority}
-                onChange={(e) => setFilters((prev) => ({ ...prev, priority: e.target.value }))}
+                onChange={(e) => updateFilters((prev) => ({ ...prev, priority: e.target.value }))}
               >
                 <option value="">All priorities</option>
                 <option value="high">High</option>
@@ -278,7 +357,7 @@ export function Workspace() {
                 className="input"
                 aria-label="Filter by assignee"
                 value={filters.assigneeId}
-                onChange={(e) => setFilters((prev) => ({ ...prev, assigneeId: e.target.value }))}
+                onChange={(e) => updateFilters((prev) => ({ ...prev, assigneeId: e.target.value }))}
               >
                 <option value="">All assignees</option>
                 <option value="unassigned">Unassigned</option>
@@ -293,9 +372,9 @@ export function Workspace() {
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={() => setFilters(EMPTY_FILTERS)}
+                  onClick={() => updateFilters(EMPTY_FILTERS)}
                 >
-                  Clear
+                  Show all
                 </button>
               )}
             </div>
@@ -308,8 +387,39 @@ export function Workspace() {
               updatingTaskId={updatingTaskId}
               onEdit={openEditTaskForm}
               onQuickStatusChange={handleQuickStatusChange}
-              onClearFilters={() => setFilters(EMPTY_FILTERS)}
+              onClearFilters={() => updateFilters(EMPTY_FILTERS)}
             />
+
+            {!loadingTasks && !tasksError && pagination.totalPages > 1 && (
+              <nav className="pagination-bar" aria-label="Task list pagination">
+                <span className="muted-small">
+                  Showing {(pagination.page - 1) * pagination.limit + 1}–
+                  {Math.min(pagination.page * pagination.limit, pagination.total)} of{' '}
+                  {pagination.total} tasks
+                </span>
+                <div className="pagination-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    disabled={!pagination.hasPrevPage}
+                    onClick={() => setPage((prev) => Math.max(1, prev - 1))}
+                  >
+                    Previous
+                  </button>
+                  <span className="pagination-page">
+                    Page {pagination.page} of {pagination.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    disabled={!pagination.hasNextPage}
+                    onClick={() => setPage((prev) => prev + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              </nav>
+            )}
           </>
         )}
       </section>

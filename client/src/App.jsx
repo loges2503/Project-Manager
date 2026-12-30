@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { fetchCurrentUser, logoutUser } from './api/auth.js';
 import { clearStoredToken, getStoredToken, setStoredToken } from './api/http.js';
 import { AuthForm } from './components/AuthForm.jsx';
+import { ChatPanel } from './components/ChatPanel.jsx';
 import { Workspace } from './components/Workspace.jsx';
 
 function App() {
@@ -9,6 +10,13 @@ function App() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [sessionError, setSessionError] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
+  const [activeView, setActiveView] = useState('workspace');
+  const [activeProject, setActiveProject] = useState(null);
+  const [taskRefreshKey, setTaskRefreshKey] = useState(0);
+
+  const handleTasksMutated = useCallback(() => {
+    setTaskRefreshKey((prev) => prev + 1);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -60,6 +68,8 @@ function App() {
     } finally {
       clearStoredToken();
       setUser(null);
+      setActiveView('workspace');
+      setActiveProject(null);
       setSessionError('');
       setLoggingOut(false);
     }
@@ -77,10 +87,20 @@ function App() {
           {user && (
             <div className="top-bar-user">
               <nav className="nav-pills" aria-label="Main navigation">
-                <span className="nav-pill active">Projects & Tasks</span>
-                <span className="nav-pill disabled" title="Coming in Step 4">
-                  Chat (Step 4)
-                </span>
+                <button
+                  type="button"
+                  className={`nav-pill ${activeView === 'workspace' ? 'active' : ''}`}
+                  onClick={() => setActiveView('workspace')}
+                >
+                  Projects & Tasks
+                </button>
+                <button
+                  type="button"
+                  className={`nav-pill ${activeView === 'chat' ? 'active' : ''}`}
+                  onClick={() => setActiveView('chat')}
+                >
+                  AI Assistant
+                </button>
               </nav>
               <span className="user-label">{user.name}</span>
               <button
@@ -108,7 +128,20 @@ function App() {
             <div className="loading-box">Checking your session...</div>
           </div>
         ) : user ? (
-          <Workspace />
+          <>
+            <div hidden={activeView !== 'workspace'}>
+              <Workspace
+                onActiveProjectChange={setActiveProject}
+                refreshKey={taskRefreshKey}
+              />
+            </div>
+            <div hidden={activeView !== 'chat'}>
+              <ChatPanel
+                activeProject={activeProject}
+                onTasksMutated={handleTasksMutated}
+              />
+            </div>
+          </>
         ) : (
           <AuthForm onAuthenticated={handleAuthenticated} />
         )}

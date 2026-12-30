@@ -37,9 +37,9 @@ export function TaskList({
       <div className="empty-state">
         {hasActiveFilters ? (
           <>
-            No tasks match your current search or filters.{' '}
+            No tasks match your current view or filters.{' '}
             <button type="button" className="link-btn" onClick={onClearFilters}>
-              Clear filters
+              Show all tasks
             </button>
           </>
         ) : (

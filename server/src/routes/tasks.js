@@ -39,9 +39,32 @@ function formatDueDate(value) {
   return new Date(value).toISOString().slice(0, 10);
 }
 
-// GET /api/tasks - search & filter tasks across projects the user belongs to
+// GET /api/tasks - search, filter & paginate tasks across projects the user belongs to
 router.get('/', async (req, res) => {
-  const { projectId, q, status, priority, assigneeId, dueBefore, dueAfter } = req.query;
+  const { projectId, q, status, priority, assigneeId, dueBefore, dueAfter, page, limit } =
+    req.query;
+
+  // Parse and validate pagination parameters
+  const DEFAULT_LIMIT = 20;
+  const MAX_LIMIT = 100;
+
+  let pageNum = 1;
+  if (page !== undefined && String(page).trim() !== '') {
+    const parsedPage = Number(page);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return res.status(400).json({ error: 'page must be a positive integer.' });
+    }
+    pageNum = parsedPage;
+  }
+
+  let limitNum = DEFAULT_LIMIT;
+  if (limit !== undefined && String(limit).trim() !== '') {
+    const parsedLimit = Number(limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return res.status(400).json({ error: 'limit must be a positive integer.' });
+    }
+    limitNum = Math.min(parsedLimit, MAX_LIMIT);
+  }
 
   const filter = {};
 
@@ -56,7 +79,17 @@ router.get('/', async (req, res) => {
     const myProjects = await Project.find({ members: req.user._id }).select('_id');
     const projectIds = myProjects.map((project) => project._id);
     if (projectIds.length === 0) {
-      return res.json({ tasks: [] });
+      return res.json({
+        tasks: [],
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPrevPage: false,
+        },
+      });
     }
     filter.project = { $in: projectIds };
   }
@@ -108,12 +141,26 @@ router.get('/', async (req, res) => {
     }
   }
 
-  const tasks = await populateTaskQuery(
-    Task.find(filter).sort({ createdAt: -1 }).limit(200)
-  );
+  const skip = (pageNum - 1) * limitNum;
+  const [total, tasks] = await Promise.all([
+    Task.countDocuments(filter),
+    populateTaskQuery(
+      Task.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limitNum)
+    ),
+  ]);
+
+  const totalPages = total === 0 ? 0 : Math.ceil(total / limitNum);
 
   return res.json({
     tasks: tasks.map(serializeTask),
+    pagination: {
+      page: pageNum,
+      limit: limitNum,
+      total,
+      totalPages,
+      hasNextPage: totalPages > 0 && pageNum < totalPages,
+      hasPrevPage: totalPages > 0 && pageNum > 1,
+    },
   });
 });
 
