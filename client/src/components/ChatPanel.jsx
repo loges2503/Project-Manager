@@ -40,6 +40,143 @@ function createMessageId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// Lightweight, XSS-safe inline Markdown renderer (**bold**, *italic*, `code`)
+function renderInlineMarkdown(text, keyPrefix) {
+  const tokens = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*)/g);
+  return tokens.map((token, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return <strong key={key}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return (
+        <code key={key} className="chat-md-code">
+          {token.slice(1, -1)}
+        </code>
+      );
+    }
+    if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+      return <em key={key}>{token.slice(1, -1)}</em>;
+    }
+    return token;
+  });
+}
+
+// Renders structured assistant replies cleanly without raw Markdown symbols
+function FormattedMessage({ content }) {
+  const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    const headingMatch = line.match(/^#{1,3}\s+(.*)$/);
+    if (headingMatch) {
+      blocks.push(
+        <p key={`h-${i}`} className="chat-md-heading">
+          {renderInlineMarkdown(headingMatch[1].trim(), `h-${i}`)}
+        </p>
+      );
+      i += 1;
+      continue;
+    }
+
+    const bulletMatch = line.match(/^(\s*)[*-]\s+(.*)$/);
+    if (bulletMatch) {
+      const items = [];
+      const baseIndent = bulletMatch[1].length;
+
+      while (i < lines.length) {
+        const match = lines[i].match(/^(\s*)[*-]\s+(.*)$/);
+        if (!match) break;
+
+        const indent = match[1].length;
+        const text = match[2].trim();
+
+        if (indent > baseIndent && items.length > 0) {
+          items[items.length - 1].subItems.push({ text, key: i });
+        } else {
+          items.push({ text, key: i, subItems: [] });
+        }
+        i += 1;
+      }
+
+      blocks.push(
+        <ul key={`ul-${blocks.length}`} className="chat-md-list">
+          {items.map((item) => (
+            <li key={`li-${item.key}`}>
+              {renderInlineMarkdown(item.text, `li-${item.key}`)}
+              {item.subItems.length > 0 && (
+                <ul className="chat-md-sublist">
+                  {item.subItems.map((sub) => (
+                    <li key={`sub-${sub.key}`}>
+                      {renderInlineMarkdown(sub.text, `sub-${sub.key}`)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    const orderedMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
+    if (orderedMatch) {
+      const items = [];
+      while (i < lines.length) {
+        const match = lines[i].match(/^(\s*)\d+\.\s+(.*)$/);
+        if (!match) break;
+        items.push({ text: match[2].trim(), key: i });
+        i += 1;
+      }
+
+      blocks.push(
+        <ol key={`ol-${blocks.length}`} className="chat-md-ordered">
+          {items.map((item) => (
+            <li key={`oli-${item.key}`}>
+              {renderInlineMarkdown(item.text, `oli-${item.key}`)}
+            </li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    const paragraphLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^#{1,3}\s+/.test(lines[i]) &&
+      !/^(\s*)[*-]\s+/.test(lines[i]) &&
+      !/^(\s*)\d+\.\s+/.test(lines[i])
+    ) {
+      paragraphLines.push(lines[i]);
+      i += 1;
+    }
+
+    blocks.push(
+      <p key={`p-${blocks.length}`} className="chat-md-paragraph">
+        {paragraphLines.map((pLine, idx) => (
+          <span key={`pl-${idx}`}>
+            {idx > 0 && <br />}
+            {renderInlineMarkdown(pLine, `p-${blocks.length}-${idx}`)}
+          </span>
+        ))}
+      </p>
+    );
+  }
+
+  return <div className="chat-md">{blocks}</div>;
+}
+
 export function ChatPanel({ activeProject, onTasksMutated }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -186,7 +323,9 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
               >
                 <div className={`chat-bubble ${isUser ? 'chat-bubble-user' : 'chat-bubble-ai'}`}>
                   <div className="chat-bubble-role">{isUser ? 'You' : 'Assistant'}</div>
-                  <div className="chat-bubble-text">{message.content}</div>
+                  <div className="chat-bubble-text">
+                    {isUser ? message.content : <FormattedMessage content={message.content} />}
+                  </div>
 
                   {toolActions.length > 0 && (
                     <div className="chat-tools-block">

@@ -937,6 +937,51 @@ textarea:focus-visible {
   line-height: 1.48;
 }
 
+.chat-md {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.chat-md-paragraph {
+  margin: 0;
+}
+
+.chat-md-heading {
+  margin: 0.1rem 0 0;
+  font-weight: 700;
+  font-size: 0.96rem;
+}
+
+.chat-md-list,
+.chat-md-ordered {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.chat-md-sublist {
+  margin: 0.2rem 0 0;
+  padding-left: 1.05rem;
+  list-style-type: circle;
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  font-size: 0.89rem;
+  color: rgba(43, 33, 31, 0.88);
+}
+
+.chat-md-code {
+  padding: 0.08rem 0.32rem;
+  border-radius: 5px;
+  background: rgba(43, 33, 31, 0.08);
+  font-size: 0.85em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 .chat-tools-block {
   margin-top: 0.65rem;
   padding-top: 0.55rem;

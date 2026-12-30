@@ -15,6 +15,50 @@ const router = express.Router();
 
 const MAX_TOOL_ROUNDS = 6;
 const MUTATION_TOOLS = new Set(['create_task', 'update_task']);
+const TOOL_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let cachedAiClient = null;
+let cachedAiKey = '';
+let cachedToolDeclarations = null;
+let cachedToolsExpiresAt = 0;
+
+function getAiClient(apiKey) {
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({ apiKey });
+    cachedAiKey = apiKey;
+  }
+  return cachedAiClient;
+}
+
+async function getToolDeclarations(mcpClient) {
+  const now = Date.now();
+  if (cachedToolDeclarations && now < cachedToolsExpiresAt) {
+    return cachedToolDeclarations;
+  }
+  const { tools } = await mcpClient.listTools();
+  const declarations = mcpToolsToGeminiDeclarations(tools);
+  cachedToolDeclarations = declarations;
+  cachedToolsExpiresAt = now + TOOL_CACHE_TTL_MS;
+  return declarations;
+}
+
+function buildGenerationConfig({ model, systemInstruction, functionDeclarations }) {
+  const config = {
+    systemInstruction,
+    tools: functionDeclarations.length > 0 ? [{ functionDeclarations }] : undefined,
+  };
+
+  // Disable dynamic thinking by default on Gemini 2.5 models for much faster tool-calling chat
+  const envBudget = process.env.GEMINI_THINKING_BUDGET;
+  if (model.includes('gemini-2.5')) {
+    const parsedBudget = envBudget !== undefined && envBudget !== '' ? Number(envBudget) : 0;
+    if (Number.isInteger(parsedBudget) && parsedBudget >= -1) {
+      config.thinkingConfig = { thinkingBudget: parsedBudget };
+    }
+  }
+
+  return config;
+}
 
 // Protect chat endpoint against accidental request loops
 const chatLimiter = createRateLimiter({
@@ -29,22 +73,34 @@ router.use(requireAuth);
 function buildSystemInstruction({ user, activeProject }) {
   const today = new Date().toISOString().slice(0, 10);
   const lines = [
-    'You are the AI assistant inside Project Manager Assistant, a paper-planner task manager.',
+    'You are the AI assistant inside Project Manager Assistant, a clean paper-planner task manager.',
     `Today's date is ${today} (YYYY-MM-DD). Use this when interpreting relative dates like "today", "tomorrow", or "next week".`,
     `The logged-in user is ${user.name} (${user.email}).`,
     'All project and task actions go through the connected MCP tools, which are already scoped to this logged-in user.',
-    'Rules:',
+    '',
+    'Safety & Accuracy Rules:',
     '- Never invent project IDs, task IDs, or user IDs. Call list_projects, list_members, or search_tasks first when you need real IDs.',
-    '- There are intentionally no delete tools. If the user asks to delete a task or project, politely explain that deleting is not available through the assistant.',
-    '- When update_task returns a "changes" array, clearly mention what changed (old value -> new value).',
-    '- When create_task succeeds, confirm the task title, project, status, priority, assignee, and due date if set.',
-    '- If a request is ambiguous (e.g., multiple matching tasks), ask a short clarifying question before updating.',
-    '- Keep replies concise, clear, and well formatted for a small chat panel.',
+    '- There are intentionally no delete tools. If asked to delete a task or project, politely explain that deleting is not available through the assistant.',
+    '- If a request is ambiguous (for example, multiple matching tasks), ask one short clarifying question before updating.',
+    '',
+    'Response Style & Structure:',
+    '- Be warm, direct, and concise — avoid filler sentences (for example, skip "There are no other tasks in this project" unless the user asks if anything else exists).',
+    '- Start with a single short summary line (e.g., "You have **1 task** in **Arogyam Kitchen**:").',
+    '- Present tasks cleanly using a short structured list:',
+    '  - **Task Title**',
+    '    - Status: To Do | Priority: High | Due: Jan 1, 2027',
+    '    - Assignee: Name (only include when assigned)',
+    '    - Notes: brief description (only include when present)',
+    '- Always use readable labels for status ("To Do", "In Progress", "Done"), priority ("Low", "Medium", "High"), and dates (e.g., "Jan 1, 2027" instead of raw ISO "2027-01-01").',
+    '- When listing projects or members, use a tight bulleted list with key details on one line each.',
+    '- When create_task succeeds, confirm cleanly in 1 short summary line plus compact key details.',
+    '- When update_task returns a "changes" array, clearly show what changed using "Old -> New" format.',
+    '- Do not use raw JSON, internal IDs, or unnecessary headings in replies.',
   ];
 
   if (activeProject) {
     lines.push(
-      `The user currently has this project open in the app: "${activeProject.name}" (projectId: ${activeProject.id}). If they say "this project" or "here", refer to this project.`
+      `Active project context: "${activeProject.name}" (projectId: ${activeProject.id}). When the user says "this project" or "here", refer to this project.`
     );
   }
 
@@ -147,14 +203,18 @@ router.post('/', chatLimiter, async (req, res) => {
     }
   }
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = getAiClient(apiKey);
   const contents = toGeminiContents(messages);
   const systemInstruction = buildSystemInstruction({ user: req.user, activeProject });
 
   try {
     const result = await withMcpClient(req.token, async (mcpClient) => {
-      const { tools } = await mcpClient.listTools();
-      const functionDeclarations = mcpToolsToGeminiDeclarations(tools);
+      const functionDeclarations = await getToolDeclarations(mcpClient);
+      const generationConfig = buildGenerationConfig({
+        model,
+        systemInstruction,
+        functionDeclarations,
+      });
       const toolActions = [];
       let tasksMutated = false;
 
@@ -162,10 +222,7 @@ router.post('/', chatLimiter, async (req, res) => {
         const response = await ai.models.generateContent({
           model,
           contents,
-          config: {
-            systemInstruction,
-            tools: functionDeclarations.length > 0 ? [{ functionDeclarations }] : undefined,
-          },
+          config: generationConfig,
         });
 
         const functionCalls = response.functionCalls || [];
@@ -190,30 +247,37 @@ router.post('/', chatLimiter, async (req, res) => {
           }
         );
 
+        // Execute independent tool calls in the same round concurrently
+        const executedCalls = await Promise.all(
+          functionCalls.map(async (call) => {
+            const toolName = call.name;
+            const toolArgs = call.args && typeof call.args === 'object' ? call.args : {};
+
+            let callResult;
+            try {
+              callResult = await mcpClient.callTool({
+                name: toolName,
+                arguments: toolArgs,
+              });
+            } catch (toolErr) {
+              callResult = {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: toolErr?.message || `Failed to execute tool "${toolName}".`,
+                  },
+                ],
+              };
+            }
+
+            const parsedTool = extractToolResultPayload(callResult);
+            return { call, toolName, toolArgs, parsedTool };
+          })
+        );
+
         const responseParts = [];
-        for (const call of functionCalls) {
-          const toolName = call.name;
-          const toolArgs = call.args && typeof call.args === 'object' ? call.args : {};
-
-          let callResult;
-          try {
-            callResult = await mcpClient.callTool({
-              name: toolName,
-              arguments: toolArgs,
-            });
-          } catch (toolErr) {
-            callResult = {
-              isError: true,
-              content: [
-                {
-                  type: 'text',
-                  text: toolErr?.message || `Failed to execute tool "${toolName}".`,
-                },
-              ],
-            };
-          }
-
-          const parsedTool = extractToolResultPayload(callResult);
+        for (const { call, toolName, toolArgs, parsedTool } of executedCalls) {
           toolActions.push(summarizeToolAction(toolName, toolArgs, parsedTool));
 
           if (!parsedTool.isError && MUTATION_TOOLS.has(toolName)) {
