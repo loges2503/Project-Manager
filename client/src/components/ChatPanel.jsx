@@ -8,6 +8,80 @@ const STARTER_PROMPTS = [
   'Who are the members of this project?',
 ];
 
+const VOICE_REPLIES_STORAGE_KEY = 'pma_voice_replies';
+
+function getSpeechRecognitionConstructor() {
+  if (typeof window === 'undefined') return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function canUseSpeechSynthesis() {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof window.SpeechSynthesisUtterance === 'function';
+}
+
+// Converts formatted Markdown replies into smooth, natural text for speech synthesis
+function stripMarkdownForSpeech(text) {
+  return String(text || '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/^#{1,3}\s+/gm, '')
+    .replace(/^\s*[-*]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/\s*\|\s*/g, ', ')
+    .replace(/->|→/g, ' to ')
+    .replace(/\s*\n+\s*/g, '. ')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function getVoiceErrorMessage(code) {
+  switch (code) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Microphone permission was blocked. Allow microphone access in your browser address bar and try again.';
+    case 'no-speech':
+      return 'No speech was detected. Click the mic and try speaking again.';
+    case 'audio-capture':
+      return 'No microphone was found. Check that a mic is connected and enabled.';
+    case 'network':
+      return 'Voice recognition hit a network issue. Please try again.';
+    default:
+      return 'Voice input stopped unexpectedly. Please try again.';
+  }
+}
+
+function MicIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5 11a7 7 0 0 0 14 0" />
+      <line x1="12" y1="18" x2="12" y2="21" />
+      <line x1="8.5" y1="21" x2="15.5" y2="21" />
+    </svg>
+  );
+}
+
+function SpeakerIcon({ active }) {
+  return (
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      {active ? (
+        <>
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M19 5a9 9 0 0 1 0 14" />
+        </>
+      ) : (
+        <>
+          <line x1="22" y1="9" x2="16" y2="15" />
+          <line x1="16" y1="9" x2="22" y2="15" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 const TOOL_LABELS = {
   list_projects: 'Listed projects',
   list_members: 'Listed members',
@@ -182,15 +256,193 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState(null);
+  const [voiceReplies, setVoiceReplies] = useState(() => {
+    try {
+      return window.localStorage.getItem(VOICE_REPLIES_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const messagesEndRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const transcriptRef = useRef('');
+  const manualStopRef = useRef(false);
+  const submitPromptRef = useRef(null);
+
+  const sttSupported = Boolean(getSpeechRecognitionConstructor());
+  const ttsSupported = canUseSpeechSynthesis();
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, sending]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VOICE_REPLIES_STORAGE_KEY, String(voiceReplies));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [voiceReplies]);
+
+  // Clean up mic recognition and speech output when leaving the chat tab
+  useEffect(() => {
+    return () => {
+      manualStopRef.current = true;
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // Ignore abort errors on unmount
+        }
+        recognitionRef.current = null;
+      }
+      if (canUseSpeechSynthesis()) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  function stopSpeaking() {
+    if (canUseSpeechSynthesis()) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingMessageId(null);
+  }
+
+  function speakText(text, messageId) {
+    if (!ttsSupported) return;
+    const spoken = stripMarkdownForSpeech(text);
+    if (!spoken) return;
+
+    window.speechSynthesis.cancel();
+    const utterance = new window.SpeechSynthesisUtterance(spoken);
+    utterance.lang = 'en-US';
+    utterance.rate = 1.03;
+    utterance.pitch = 1;
+
+    utterance.onstart = () => setSpeakingMessageId(messageId);
+    utterance.onend = () => setSpeakingMessageId(null);
+    utterance.onerror = () => setSpeakingMessageId(null);
+
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function handleToggleSpeakMessage(message) {
+    if (speakingMessageId === message.id) {
+      stopSpeaking();
+    } else {
+      speakText(message.content, message.id);
+    }
+  }
+
+  function handleToggleVoiceReplies() {
+    setVoiceReplies((prev) => {
+      const next = !prev;
+      if (!next) {
+        stopSpeaking();
+      }
+      return next;
+    });
+  }
+
+  function stopListening() {
+    if (!recognitionRef.current) return;
+    manualStopRef.current = true;
+    try {
+      recognitionRef.current.stop();
+    } catch {
+      setIsListening(false);
+    }
+  }
+
+  function handleToggleVoiceInput() {
+    if (sending) return;
+    if (isListening) {
+      stopListening();
+      return;
+    }
+
+    const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
+    if (!SpeechRecognitionCtor) {
+      setError('Voice input is not supported in this browser. Try Chrome or Edge.');
+      return;
+    }
+
+    stopSpeaking();
+    setError('');
+    transcriptRef.current = '';
+    manualStopRef.current = false;
+
+    const recognition = new SpeechRecognitionCtor();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      setIsListening(true);
+    };
+
+    recognition.onresult = (event) => {
+      let finalText = '';
+      let interimText = '';
+
+      for (let i = 0; i < event.results.length; i += 1) {
+        const chunk = event.results[i][0]?.transcript || '';
+        if (event.results[i].isFinal) {
+          finalText += `${chunk} `;
+        } else {
+          interimText += chunk;
+        }
+      }
+
+      const combined = `${finalText}${interimText}`.trim();
+      transcriptRef.current = combined;
+      setInput(combined);
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'aborted' && manualStopRef.current) {
+        return;
+      }
+      setError(getVoiceErrorMessage(event.error));
+      transcriptRef.current = '';
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+      recognitionRef.current = null;
+      const spokenText = transcriptRef.current.trim();
+      const wasManualStop = manualStopRef.current;
+      transcriptRef.current = '';
+      manualStopRef.current = false;
+
+      // Auto-send when the user finishes speaking; if they clicked Stop manually, keep text for editing
+      if (spokenText && !wasManualStop && submitPromptRef.current) {
+        submitPromptRef.current(spokenText);
+      }
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setIsListening(false);
+      setError('Could not start the microphone. Please try again.');
+    }
+  }
+
   async function submitPrompt(rawText) {
     const text = rawText.trim();
     if (!text || sending) return;
+
+    if (isListening) {
+      stopListening();
+    }
+    stopSpeaking();
 
     const userMessage = {
       id: createMessageId(),
@@ -220,6 +472,10 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
 
       setMessages((prev) => [...prev, assistantMessage]);
 
+      if (voiceReplies && ttsSupported) {
+        speakText(assistantMessage.content, assistantMessage.id);
+      }
+
       if (data.tasksMutated && onTasksMutated) {
         onTasksMutated();
       }
@@ -232,6 +488,11 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
       setSending(false);
     }
   }
+
+  // Keep latest submitPrompt available to SpeechRecognition callbacks
+  useEffect(() => {
+    submitPromptRef.current = submitPrompt;
+  });
 
   function handleSubmit(event) {
     event.preventDefault();
@@ -246,6 +507,10 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
   }
 
   function handleClearChat() {
+    if (isListening) {
+      stopListening();
+    }
+    stopSpeaking();
     setMessages([]);
     setError('');
     setInput('');
@@ -270,6 +535,18 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
         </div>
 
         <div className="header-actions">
+          {ttsSupported && (
+            <button
+              type="button"
+              className={`btn-secondary chat-voice-toggle ${voiceReplies ? 'chat-voice-toggle-on' : ''}`}
+              onClick={handleToggleVoiceReplies}
+              aria-pressed={voiceReplies}
+              title={voiceReplies ? 'Turn off spoken assistant replies' : 'Read assistant replies aloud'}
+            >
+              <SpeakerIcon active={voiceReplies} />
+              <span>{voiceReplies ? 'Voice on' : 'Voice off'}</span>
+            </button>
+          )}
           {messages.length > 0 && (
             <button
               type="button"
@@ -322,7 +599,21 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
                 className={`chat-row ${isUser ? 'chat-row-user' : 'chat-row-assistant'}`}
               >
                 <div className={`chat-bubble ${isUser ? 'chat-bubble-user' : 'chat-bubble-ai'}`}>
-                  <div className="chat-bubble-role">{isUser ? 'You' : 'Assistant'}</div>
+                  <div className="chat-bubble-header">
+                    <div className="chat-bubble-role">{isUser ? 'You' : 'Assistant'}</div>
+                    {!isUser && ttsSupported && (
+                      <button
+                        type="button"
+                        className="chat-speak-btn"
+                        onClick={() => handleToggleSpeakMessage(message)}
+                        aria-label={speakingMessageId === message.id ? 'Stop speaking' : 'Listen to reply'}
+                        title={speakingMessageId === message.id ? 'Stop speaking' : 'Listen to reply'}
+                      >
+                        <SpeakerIcon active={speakingMessageId !== message.id} />
+                        <span>{speakingMessageId === message.id ? 'Stop' : 'Listen'}</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="chat-bubble-text">
                     {isUser ? message.content : <FormattedMessage content={message.content} />}
                   </div>
@@ -411,6 +702,13 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
         <div ref={messagesEndRef} />
       </div>
 
+      {isListening && (
+        <div className="chat-listening-bar" role="status" aria-live="polite">
+          <span className="chat-listening-dot" aria-hidden="true" />
+          Listening… speak your task command (pausing sends automatically, or click Stop to edit).
+        </div>
+      )}
+
       <form className="chat-composer" onSubmit={handleSubmit}>
         <label htmlFor="chat-input" className="sr-only">
           Ask the assistant about your projects or tasks
@@ -419,13 +717,31 @@ export function ChatPanel({ activeProject, onTasksMutated }) {
           id="chat-input"
           className="input chat-input"
           rows={2}
-          placeholder="Ask to list, search, create, or update tasks... (Enter to send, Shift+Enter for new line)"
+          placeholder={
+            sttSupported
+              ? 'Type or click the mic to speak (e.g., "Set this task to high priority")...'
+              : 'Ask to list, search, create, or update tasks... (Enter to send, Shift+Enter for new line)'
+          }
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           disabled={sending}
           maxLength={2000}
         />
+        {sttSupported && (
+          <button
+            type="button"
+            className={`btn-secondary chat-mic-btn ${isListening ? 'chat-mic-btn-active' : ''}`}
+            onClick={handleToggleVoiceInput}
+            disabled={sending}
+            aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
+            aria-pressed={isListening}
+            title={isListening ? 'Stop listening and keep text' : 'Speak your command'}
+          >
+            <MicIcon />
+            <span>{isListening ? 'Stop' : 'Speak'}</span>
+          </button>
+        )}
         <button type="submit" className="btn chat-send-btn" disabled={sending || !input.trim()}>
           {sending ? 'Sending...' : 'Send'}
         </button>
